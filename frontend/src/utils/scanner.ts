@@ -31,9 +31,10 @@ function computeEligibleBadges(r: ScanResult): number[] {
     return eligible;
 }
 
-// Cache scan results for 60s
+// Cache scan results for 5 min
 const scanCache = new Map<string, { result: ScanResult; ts: number }>();
-const CACHE_TTL = 60_000;
+const CACHE_TTL = 300_000;
+const SCAN_TIMEOUT_MS = 30_000;
 
 // Cache bech32 → hex address resolution
 const hexAddrCache = new Map<string, string>();
@@ -80,10 +81,21 @@ export async function scanAddress(
         const height = Number(currentBlock);
         console.log(`[scanner] Scanning ${address.slice(0, 16)}... (${height} blocks, hex=${hexAddr.slice(0, 18)})`);
 
-        const BATCH = 10;
-        for (let b = 1; b <= height; b += BATCH) {
+        const BATCH = 100;
+        const startTime = Date.now();
+        let timedOut = false;
+
+        // Scan backwards — most activity is recent
+        for (let b = height; b >= 1; b -= BATCH) {
+            if (Date.now() - startTime > SCAN_TIMEOUT_MS) {
+                console.warn(`[scanner] Timeout after ${SCAN_TIMEOUT_MS}ms, partial results (down to block ${b})`);
+                timedOut = true;
+                break;
+            }
+
+            const batchStart = Math.max(1, b - BATCH + 1);
             const promises: Promise<void>[] = [];
-            for (let i = b; i < b + BATCH && i <= height; i++) {
+            for (let i = b; i >= batchStart; i--) {
                 const blockNum = i;
                 promises.push(
                     provider.getBlock(BigInt(blockNum), true)
@@ -111,7 +123,8 @@ export async function scanAddress(
                 );
             }
             await Promise.all(promises);
-            onProgress?.(Math.min(100, Math.round((b / height) * 100)));
+            // Progress: percentage of blocks scanned (going backwards)
+            onProgress?.(Math.min(100, Math.round(((height - b) / height) * 100)));
         }
 
         // Resolve interaction contracts to detect MotoSwap swaps
@@ -123,7 +136,7 @@ export async function scanAddress(
             }
         }
 
-        console.log(`[scanner] Done: txs=${totalTxs} deploys=${deployments} swaps=${swaps} gas=${gasSpent}`);
+        console.log(`[scanner] ${timedOut ? 'Partial' : 'Done'}: txs=${totalTxs} deploys=${deployments} swaps=${swaps} gas=${gasSpent}`);
     } catch (err) {
         console.warn(`[scanner] Error scanning ${address}:`, err);
     }

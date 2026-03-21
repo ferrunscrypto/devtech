@@ -52,9 +52,10 @@ function getProvider(): JSONRpcProvider {
     return provider;
 }
 
-// Cache scan results for 60s
+// Cache scan results for 5 min (chain data rarely changes)
 const scanCache = new Map<string, { result: ScanResult; ts: number }>();
-const CACHE_TTL = 60_000;
+const CACHE_TTL = 300_000;
+const SCAN_TIMEOUT_MS = 30_000; // Abort after 30s and return partial results
 
 // Cache bech32 → hex address resolution
 const hexAddrCache = new Map<string, string>();
@@ -121,11 +122,22 @@ export async function scanAddress(address: string): Promise<ScanResult> {
         const height = Number(currentBlock);
         console.log(`[scanner] Scanning ${address.slice(0, 16)}... across ${height} blocks (hex=${hexAddr.slice(0, 18)})`);
 
-        const BATCH = 10;
-        for (let b = 1; b <= height; b += BATCH) {
+        const BATCH = 100;
+        const startTime = Date.now();
+        let timedOut = false;
+
+        // Scan backwards from latest block — most activity is recent
+        for (let b = height; b >= 1; b -= BATCH) {
+            if (Date.now() - startTime > SCAN_TIMEOUT_MS) {
+                console.warn(`[scanner] Timeout after ${SCAN_TIMEOUT_MS}ms, returning partial results (scanned down to block ${b})`);
+                timedOut = true;
+                break;
+            }
+
+            const batchStart = Math.max(1, b - BATCH + 1);
             const promises: Promise<void>[] = [];
 
-            for (let i = b; i < b + BATCH && i <= height; i++) {
+            for (let i = b; i >= batchStart; i--) {
                 const blockNum = i;
                 promises.push(
                     rpc.getBlock(BigInt(blockNum), true)
@@ -185,7 +197,7 @@ export async function scanAddress(address: string): Promise<ScanResult> {
             }
         }
 
-        console.log(`[scanner] Done: txs=${totalTxs} deploys=${deployments} swaps=${swaps} gas=${gasSpent}`);
+        console.log(`[scanner] ${timedOut ? 'Partial' : 'Done'}: txs=${totalTxs} deploys=${deployments} swaps=${swaps} gas=${gasSpent}`);
     } catch (err) {
         console.warn(`[scanner] Error scanning ${address}:`, err);
     }
